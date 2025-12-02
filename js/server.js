@@ -1,47 +1,11 @@
-import express from 'express';
-import bodyParser from 'body-parser';
-import compression from 'compression';
 import { createServer } from 'http';
 import { Server } from 'socket.io';
 import config from './config.js';
 import { queueEmit } from './queueEmit.js';
+import { BufferQueue } from './BufferQueue.js';
+import { EVENTS } from './events.js';
 
 let clientSeq = 0;
-
-const createDataBuffer = (socket) => ({
-  socket,
-  buffer: null,
-  processing: false
-});
-
-const processDataBuffer = (state, channel, targetSocket, event) => {
-  if (!state.buffer) {
-    state.processing = false;
-    return;
-  }
-
-  const data = state.buffer;
-  state.buffer = null;
-
-  queueEmit(targetSocket, event, { channel, data }, () => {
-    if (state.buffer) {
-      processDataBuffer(state, channel, targetSocket, event);
-    } else {
-      state.processing = false;
-    }
-  });
-};
-
-const appendToBuffer = (state, newData, channel, targetSocket, event) => {
-  state.buffer = state.buffer 
-    ? Buffer.concat([state.buffer, newData])
-    : newData;
-
-  if (!state.processing) {
-    state.processing = true;
-    processDataBuffer(state, channel, targetSocket, event);
-  }
-};
 
 export const startServer = (args) => {
   let port = config.serverPort;
@@ -50,13 +14,7 @@ export const startServer = (args) => {
     if (!isNaN(p)) port = p;
   }
 
-  const app = express();
-  const server = createServer(app);
-  
-  app.use(compression());
-  app.use(bodyParser.json());
-  app.use(bodyParser.urlencoded({ extended: true }));
-
+  const server = createServer();
   const io = new Server(server);
   const clients = {};
   const connections = {};
@@ -70,7 +28,7 @@ export const startServer = (args) => {
 
       toDelete.forEach(k => {
         const conn = connections[k];
-        queueEmit(conn.socket, 'client-disconnect', 
+        queueEmit(conn.socket, EVENTS.CLIENT_DISCONNECT, 
           { channel: conn.channel });
         delete connections[k];
       });
@@ -78,7 +36,7 @@ export const startServer = (args) => {
 
     socket.on('disconnect', cleanupConnections);
 
-    socket.on('wsh-connect', (data, ack) => {
+    socket.on(EVENTS.WSH_CONNECT, (data, ack) => {
       const { channel, code } = data;
       if (!channel || !code) return ack();
 
@@ -86,7 +44,7 @@ export const startServer = (args) => {
         console.error(`Client ${code} not registered`);
         const conn = connections[channel];
         if (conn) {
-          queueEmit(conn.socket, 'client-disconnect', { channel });
+          queueEmit(conn.socket, EVENTS.CLIENT_DISCONNECT, { channel });
         }
         return ack();
       }
@@ -98,18 +56,18 @@ export const startServer = (args) => {
         code
       };
 
-      queueEmit(clients[code].socket, 'wsh-connect', { channel });
+      queueEmit(clients[code].socket, EVENTS.WSH_CONNECT, { channel });
       ack();
     });
 
-    socket.on('wsh-disconnect', (data, ack) => {
+    socket.on(EVENTS.WSH_DISCONNECT, (data, ack) => {
       try {
         const conn = connections[data.channel];
         if (!conn) return;
 
         const client = clients[conn.code];
         if (client) {
-          queueEmit(client.socket, 'wsh-disconnect', 
+          queueEmit(client.socket, EVENTS.WSH_DISCONNECT, 
             { channel: data.channel });
         }
       } finally {
@@ -117,7 +75,7 @@ export const startServer = (args) => {
       }
     });
 
-    socket.on('wsh-data', (data, ack) => {
+    socket.on(EVENTS.WSH_DATA, (data, ack) => {
       try {
         const conn = connections[data.channel];
         if (!conn) return;
@@ -125,18 +83,20 @@ export const startServer = (args) => {
         const client = clients[conn.code];
         if (!client) return;
 
-        if (!conn.dataState) {
-          conn.dataState = createDataBuffer();
+        if (!conn.dataQueue) {
+          conn.dataQueue = new BufferQueue((chunk, done) => {
+            queueEmit(client.socket, EVENTS.WSH_DATA, 
+              { channel: conn.channel, data: chunk }, done);
+          });
         }
 
-        appendToBuffer(conn.dataState, data.data, 
-          conn.channel, client.socket, 'wsh-data');
+        conn.dataQueue.append(data.data);
       } finally {
         ack();
       }
     });
 
-    socket.on('client-register', (data, ack) => {
+    socket.on(EVENTS.CLIENT_REGISTER, (data, ack) => {
       try {
         if (!data?.code) return;
 
@@ -152,14 +112,14 @@ export const startServer = (args) => {
       }
     });
 
-    socket.on('client-disconnect', (data, ack) => {
+    socket.on(EVENTS.CLIENT_DISCONNECT, (data, ack) => {
       try {
         const { channel } = data;
         if (!channel) return;
 
         const conn = connections[channel];
         if (conn) {
-          queueEmit(conn.socket, 'client-disconnect', { channel });
+          queueEmit(conn.socket, EVENTS.CLIENT_DISCONNECT, { channel });
           delete connections[channel];
         }
       } finally {
@@ -167,17 +127,19 @@ export const startServer = (args) => {
       }
     });
 
-    socket.on('client-data', (data, ack) => {
+    socket.on(EVENTS.CLIENT_DATA, (data, ack) => {
       try {
         const conn = connections[data.channel];
         if (!conn) return;
 
-        if (!conn.clientDataState) {
-          conn.clientDataState = createDataBuffer();
+        if (!conn.clientDataQueue) {
+          conn.clientDataQueue = new BufferQueue((chunk, done) => {
+            queueEmit(conn.socket, EVENTS.CLIENT_DATA,
+              { channel: conn.channel, data: chunk }, done);
+          });
         }
 
-        appendToBuffer(conn.clientDataState, data.data,
-          conn.channel, conn.socket, 'client-data');
+        conn.clientDataQueue.append(data.data);
       } finally {
         ack();
       }

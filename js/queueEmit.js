@@ -9,10 +9,10 @@ export const queueEmit = (socket, event, data = {}, onDone) => {
   data.seq = seq++;
   socket._emitQueue.push({ event, data, onDone });
 
-  if (socket._emitting) return;
-  
-  socket._emitting = true;
-  processNext();
+  if (!socket._emitting) {
+    socket._emitting = true;
+    processNext();
+  }
 
   function processNext() {
     const item = socket._emitQueue.shift();
@@ -26,4 +26,11 @@ export const queueEmit = (socket, event, data = {}, onDone) => {
       processNext();
     });
   }
+};
+
+// Promisified version for async/await usage
+export const queueEmitAsync = (socket, event, data = {}) => {
+  return new Promise((resolve) => {
+    queueEmit(socket, event, data, resolve);
+  });
 };

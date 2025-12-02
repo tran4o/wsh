@@ -2,6 +2,8 @@ import { connect } from 'socket.io-client';
 import { Socket } from 'net';
 import config from './config.js';
 import { queueEmit } from './queueEmit.js';
+import { BufferQueue } from './BufferQueue.js';
+import { EVENTS } from './events.js';
 
 const BUFFER_SIZE = 4 * 1024 * 1024; // 4MB
 
@@ -9,45 +11,6 @@ const createLocalConnection = (onReady) => {
   const socket = new Socket();
   socket.connect(config.targetPort, config.targetHost, onReady);
   return socket;
-};
-
-const createDataBuffer = () => ({
-  buffer: null,
-  processing: false
-});
-
-const processBuffer = (state, socket, channel, emitFn) => {
-  if (!state.buffer) {
-    state.processing = false;
-    return;
-  }
-
-  const data = state.buffer;
-  state.buffer = null;
-
-  emitFn(data, () => {
-    if (state.buffer) {
-      processBuffer(state, socket, channel, emitFn);
-    } else {
-      state.processing = false;
-      socket?.resume?.();
-    }
-  });
-};
-
-const appendBuffer = (state, newData, size, socket, channel, emitFn) => {
-  state.buffer = state.buffer
-    ? Buffer.concat([state.buffer, newData])
-    : newData;
-
-  if (state.buffer.length > size) {
-    socket?.pause?.();
-  }
-
-  if (!state.processing) {
-    state.processing = true;
-    processBuffer(state, socket, channel, emitFn);
-  }
 };
 
 export const startClient = (args) => {
@@ -70,31 +33,28 @@ export const startClient = (args) => {
     console.log('Reconnect failed');
   });
 
-  socket.on('wsh-connect', (data, ack) => {
+  socket.on(EVENTS.WSH_CONNECT, (data, ack) => {
     const { channel } = data;
 
     const localSocket = createLocalConnection(() => {
       localSocket.channel = channel;
       localSockets[channel] = localSocket;
 
-      const dataState = createDataBuffer();
+      const dataQueue = new BufferQueue(
+        (chunk, done) => {
+          queueEmit(socket, EVENTS.CLIENT_DATA, { data: chunk, channel }, done);
+        },
+        localSocket,
+        BUFFER_SIZE
+      );
 
       localSocket.on('data', (chunk) => {
-        appendBuffer(
-          dataState,
-          chunk,
-          BUFFER_SIZE,
-          localSocket,
-          channel,
-          (data, done) => {
-            queueEmit(socket, 'client-data', { data, channel }, done);
-          }
-        );
+        dataQueue.append(chunk);
       });
 
       const cleanup = () => {
         if (!localSockets[channel]) return;
-        queueEmit(socket, 'client-disconnect', { channel });
+        queueEmit(socket, EVENTS.CLIENT_DISCONNECT, { channel });
         delete localSockets[channel];
       };
 
@@ -108,7 +68,7 @@ export const startClient = (args) => {
     });
   });
 
-  socket.on('wsh-disconnect', (data, ack) => {
+  socket.on(EVENTS.WSH_DISCONNECT, (data, ack) => {
     try {
       const localSocket = localSockets[data.channel];
       if (!localSocket) return;
@@ -120,25 +80,18 @@ export const startClient = (args) => {
     }
   });
 
-  socket.on('wsh-data', (data, ack) => {
+  socket.on(EVENTS.WSH_DATA, (data, ack) => {
     try {
       const localSocket = localSockets[data.channel];
       if (!localSocket) return;
 
-      if (!localSocket._writeState) {
-        localSocket._writeState = createDataBuffer();
+      if (!localSocket._writeQueue) {
+        localSocket._writeQueue = new BufferQueue((chunk, done) => {
+          localSocket.write(chunk, done);
+        });
       }
 
-      appendBuffer(
-        localSocket._writeState,
-        data.data,
-        BUFFER_SIZE,
-        null,
-        data.channel,
-        (chunk, done) => {
-          localSocket.write(chunk, done);
-        }
-      );
+      localSocket._writeQueue.append(data.data);
     } finally {
       ack();
     }
@@ -146,7 +99,7 @@ export const startClient = (args) => {
 
   socket.on('connect', () => {
     console.log('Socket connected');
-    queueEmit(socket, 'client-register', { code });
+    queueEmit(socket, EVENTS.CLIENT_REGISTER, { code });
   });
 
   socket.on('disconnect', () => {

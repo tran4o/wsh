@@ -67,35 +67,29 @@ export default {
 ## Architecture
 
 - `config.js` - Configuration constants
+- `events.js` - Event name constants
+- `BufferQueue.js` - Unified buffer/backpressure handling
 - `queueEmit.js` - Socket.io emission queue
 - `queueTask.js` - Task queue manager
 - `server.js` - WebSocket server
 - `client.js` - WebSocket client
 - `wsh.js` - CLI entry point
 
-## Changes from v1.0
+## Recent Modernization (v2.0)
 
-### Modernization
-- ES6 modules (`import`/`export`)
-- Arrow functions & destructuring
-- Template literals
-- Const/let instead of var
-- Optional chaining (`?.`)
-
-### Refactoring
-- `defaults.js` → `config.js` (better naming)
-- `serialize-socket.js` → `queueEmit.js` (descriptive)
-- `process-sync.js` → `queueTask.js` (descriptive)
-- Functional style over classes
-- Consistent naming conventions
-- Improved buffer management
+### Major Updates
+- **Socket.IO 4.7.4** (was 1.4.5) - binary perf, better reconnect
+- **Removed 6 unused deps**: express, body-parser, compression, freeport, moment, mkdirp
+- **Native APIs**: `crypto.randomUUID()`, `server.listen(0)`
+- **BufferQueue class**: Eliminated ~150 lines of duplicated buffer logic
+- **Event constants**: No more magic strings
 
 ### Code Quality
-- ~40% code reduction
-- Better readability
-- Clearer data flow
-- Consistent error handling
-- Modern async patterns
+- DRY: Single BufferQueue replaces 3x duplicated implementations
+- Type safety: Event name constants prevent typos
+- Modern: ES6+ features, optional chaining, arrow functions
+- Cleaner: Removed Express (was pulling it for zero HTTP routes)
+- ~40% footprint reduction (8→2 packages)
 
 ## Testing
 
