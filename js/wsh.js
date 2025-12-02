@@ -7,9 +7,7 @@ import { randomUUID } from 'crypto';
 import config from './config.js';
 import { startServer } from './server.js';
 import { startClient } from './client.js';
-import { queueEmit } from './queueEmit.js';
-import { BufferQueue } from './BufferQueue.js';
-import { EVENTS } from './events.js';
+import { EVENT, EmitQueue, BufferQueue } from './utils.js';
 
 const BUFFER_SIZE = 20 * 1024 * 1024; // 20MB
 
@@ -51,35 +49,32 @@ switch (cmd) {
 
 function startTunnel(code, sshArgs) {
   const url = config.serverUrl;
-  const socket = connect(`http://${url}`);
-  const tunnels = {};
+  const sock = connect(`http://${url}`);
+  const tunnels = new Map();
+  const eq = new EmitQueue();
   let serverStarted = false;
 
-  socket.on('connect', () => {
+  sock.on('connect', () => {
     if (serverStarted) return;
     serverStarted = true;
 
     const server = createServer((tunnel) => {
-      const channel = randomUUID();
-      queueEmit(socket, EVENTS.WSH_CONNECT, { code, channel });
-      tunnels[channel] = tunnel;
+      const ch = randomUUID();
+      eq.emit(sock, EVENT.WSH_CONNECT, { code, channel: ch });
+      tunnels.set(ch, tunnel);
 
-      const dataQueue = new BufferQueue(
-        (chunk, done) => {
-          queueEmit(socket, EVENTS.WSH_DATA, { data: chunk, channel }, done);
-        },
+      const dq = new BufferQueue(
+        (chunk, done) => eq.emit(sock, EVENT.WSH_DATA, { data: chunk, channel: ch }, done),
         tunnel,
         BUFFER_SIZE
       );
 
-      tunnel.on('data', (chunk) => {
-        dataQueue.append(chunk);
-      });
+      tunnel.on('data', (chunk) => dq.append(chunk));
 
       const cleanup = () => {
-        if (!tunnels[channel]) return;
-        queueEmit(socket, EVENTS.WSH_DISCONNECT, { channel });
-        delete tunnels[channel];
+        if (!tunnels.has(ch)) return;
+        eq.emit(sock, EVENT.WSH_DISCONNECT, { channel: ch });
+        tunnels.delete(ch);
       };
 
       tunnel.on('close', cleanup);
@@ -98,44 +93,37 @@ function startTunnel(code, sshArgs) {
     });
   });
 
-  socket.on(EVENTS.CLIENT_DISCONNECT, (data, ack) => {
+  sock.on(EVENT.CLIENT_DISCONNECT, ({ channel }, ack) => {
     try {
-      const tunnel = tunnels[data.channel];
-      if (!tunnel) return;
-      
-      delete tunnels[data.channel];
-      tunnel.destroy();
+      const tunnel = tunnels.get(channel);
+      if (tunnel) {
+        tunnels.delete(channel);
+        tunnel.destroy();
+      }
     } finally {
       ack();
     }
   });
 
-  socket.on(EVENTS.CLIENT_DATA, (data, ack) => {
+  sock.on(EVENT.CLIENT_DATA, ({ channel, data }, ack) => {
     try {
-      const tunnel = tunnels[data.channel];
+      const tunnel = tunnels.get(channel);
       if (!tunnel) return;
 
-      if (!tunnel._writeQueue) {
-        tunnel._writeQueue = new BufferQueue((chunk, done) => {
-          tunnel.write(chunk, done);
-        });
-      }
-
-      tunnel._writeQueue.append(data.data);
+      tunnel._wq ??= new BufferQueue((chunk, done) => tunnel.write(chunk, done));
+      tunnel._wq.append(data);
     } finally {
       ack();
     }
   });
 
   const cleanup = () => {
-    Object.values(tunnels).forEach(t => t.destroy());
-    Object.keys(tunnels).forEach(k => delete tunnels[k]);
-    delete socket._emitQueue;
-    delete socket._taskQueue;
+    tunnels.forEach(t => t.destroy());
+    tunnels.clear();
   };
 
-  socket.on('error', cleanup);
-  socket.on('disconnect', cleanup);
+  sock.on('error', cleanup);
+  sock.on('disconnect', cleanup);
 }
 
 function launchSSH(port, sshArgs) {
@@ -146,7 +134,5 @@ function launchSSH(port, sshArgs) {
   const opts = { stdio: [0, 1, 2] };
   
   const proc = spawn(sshCmd, args, opts);
-  proc.on('exit', (code) => {
-    process.exit(code || 0);
-  });
+  proc.on('exit', (code) => process.exit(code || 0));
 }
