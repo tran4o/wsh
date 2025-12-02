@@ -1,149 +1,161 @@
-var BUFFER_SIZE = 1024*1024*4; // 4 MB
+import { connect } from 'socket.io-client';
+import { Socket } from 'net';
+import config from './config.js';
+import { queueEmit } from './queueEmit.js';
 
-var express = require('express');
-var bodyParser = require('body-parser');
-var moment = require("moment");
-var defs = require("./defaults");
-var io = require("socket.io-client");
-var semit = require("./serialize-socket");
-var processSync = require("./process-sync");
-var net = require("net");
-var clientConnectHost = defs.clientConnectHost;
-var clientConnect = defs.clientConnectPort;
+const BUFFER_SIZE = 4 * 1024 * 1024; // 4MB
 
-function newLocalConnection(onDone) {
-	var client = new net.Socket();
-	client.connect(clientConnect, clientConnectHost, onDone);
-	return client;
-}
-var sseq=0;
-function exec(args) 
-{
-	var code="DEF";
-	if (args && args.length)
-		code=args.shift();
-	var url = "http://"+defs.serverUrl;
-	if (args && args.length)
-		url="http://"+args.shift();
-	console.log("Connecting as CLIENT to "+url+" with CODE '"+code+"'");
-	
-	var socket = io.connect(url);
-	var sockets={};
+const createLocalConnection = (onReady) => {
+  const socket = new Socket();
+  socket.connect(config.targetPort, config.targetHost, onReady);
+  return socket;
+};
 
-	//--------------------------
-	socket.on("connect_error",function() {
-		console.log("CONNECT_ERROR!");
-	});
-	socket.on("reconnect_failed",function() {
-		console.log("RECONNECT FAILED!");
-	});
-	//--------------------------
-	socket.on("wsh-connect",function(data,fn) 
-	{
-		//console.log("wsh-connect(ed) : "+JSON.stringify(data));
-		var channel=data.channel;
-		var csock=newLocalConnection(function() 
-		{
-			csock.channel=channel;
-			sockets[data.channel]=csock;
-			csock.on("data",function(data) 
-			{					
-				if (!csock.__data) {
-					csock.__data=data;
-				} else {
-					csock.__data=Buffer.concat([csock.__data, data]);
-				}
-				if (csock.__data.length > BUFFER_SIZE)
-					csock.pause();
-				if (!csock.__working) {
-					csock.__working=true;
-					oneData();
-				}
-				function oneData() {
-					var d = csock.__data;
-					delete csock.__data;
-					semit(socket,"client-data",{data:d,channel:channel},function() {							
-						if (!csock.__data) {
-							csock.__working=false;
-							csock.resume();
-						} else 
-							oneData();
-					});
-				}
-			});
-			csock.on("close",function() {
-				if (sockets[data.channel]) {
-					semit(socket,"client-disconnect",{channel:channel});
-					delete sockets[channel];
-				}
-			});
-			csock.on("error",function(err) {
-				console.error("Socket error : ",err);
-				if (sockets[data.channel]) {
-					semit(socket,"client-disconnect",{channel:channel});
-					delete sockets[channel];
-				}
-			});
-			fn();
-		});
-	});
-	socket.on("wsh-disconnect",function(data,fn) {
-		try {
-			var s = sockets[data.channel];
-			if (!s) 
-				return;
-			delete sockets[data.channel];
-			s.destroy();
-		} finally {
-			fn();
-		}
-	});
-	socket.on("wsh-data",function(data,fn) {
-		//console.log(data.seq+": wsh-data : "+data.data.length);
-		try 
-		{
-			var s = sockets[data.channel];
-			if (!s)
-				return;
-			if (!s._data) {
-				s._data=data.data;
-			} else {
-				s._data=Buffer.concat([s._data, data.data]);
-			}
-			if (!s._working) {
-				s._working=true;
-				oneData();
-			}
-			function oneData() 
-			{
-				var d = s._data;
-				delete s._data;
-				s.write(d,function() {
-					if (!s._data) {
-						s._working=false;
-					} else 
-						oneData();
-				});
-			}
-		} finally {
-			fn();
-		}
-	});
-	//--------------------------------
-	socket.on("connect",function() {
-		console.log(">> SOCKET CONNECT!!!")
-		semit(socket,"client-register",{code:code},function() {});
-	});
-	//--------------------------------
-	socket.on("disconnect",function() {
-		console.log(">> SOCKET DISCONNECT!!!")
-		for (var i in sockets) {
-			var s = sockets[i];
-			s.destroy();
-		}
-		sockets={};
-		delete socket._queue; //process-sync.js
-		delete socket.queue; // seralize-socket.js
-	});
-}
-exports.exec=exec;
+const createDataBuffer = () => ({
+  buffer: null,
+  processing: false
+});
+
+const processBuffer = (state, socket, channel, emitFn) => {
+  if (!state.buffer) {
+    state.processing = false;
+    return;
+  }
+
+  const data = state.buffer;
+  state.buffer = null;
+
+  emitFn(data, () => {
+    if (state.buffer) {
+      processBuffer(state, socket, channel, emitFn);
+    } else {
+      state.processing = false;
+      socket?.resume?.();
+    }
+  });
+};
+
+const appendBuffer = (state, newData, size, socket, channel, emitFn) => {
+  state.buffer = state.buffer
+    ? Buffer.concat([state.buffer, newData])
+    : newData;
+
+  if (state.buffer.length > size) {
+    socket?.pause?.();
+  }
+
+  if (!state.processing) {
+    state.processing = true;
+    processBuffer(state, socket, channel, emitFn);
+  }
+};
+
+export const startClient = (args) => {
+  let code = 'DEF';
+  if (args?.length) code = args.shift();
+
+  let url = `http://${config.serverUrl}`;
+  if (args?.length) url = `http://${args.shift()}`;
+
+  console.log(`Connecting as client '${code}' to ${url}`);
+
+  const socket = connect(url);
+  const localSockets = {};
+
+  socket.on('connect_error', () => {
+    console.log('Connection error');
+  });
+
+  socket.on('reconnect_failed', () => {
+    console.log('Reconnect failed');
+  });
+
+  socket.on('wsh-connect', (data, ack) => {
+    const { channel } = data;
+
+    const localSocket = createLocalConnection(() => {
+      localSocket.channel = channel;
+      localSockets[channel] = localSocket;
+
+      const dataState = createDataBuffer();
+
+      localSocket.on('data', (chunk) => {
+        appendBuffer(
+          dataState,
+          chunk,
+          BUFFER_SIZE,
+          localSocket,
+          channel,
+          (data, done) => {
+            queueEmit(socket, 'client-data', { data, channel }, done);
+          }
+        );
+      });
+
+      const cleanup = () => {
+        if (!localSockets[channel]) return;
+        queueEmit(socket, 'client-disconnect', { channel });
+        delete localSockets[channel];
+      };
+
+      localSocket.on('close', cleanup);
+      localSocket.on('error', (err) => {
+        console.error('Socket error:', err);
+        cleanup();
+      });
+
+      ack();
+    });
+  });
+
+  socket.on('wsh-disconnect', (data, ack) => {
+    try {
+      const localSocket = localSockets[data.channel];
+      if (!localSocket) return;
+      
+      delete localSockets[data.channel];
+      localSocket.destroy();
+    } finally {
+      ack();
+    }
+  });
+
+  socket.on('wsh-data', (data, ack) => {
+    try {
+      const localSocket = localSockets[data.channel];
+      if (!localSocket) return;
+
+      if (!localSocket._writeState) {
+        localSocket._writeState = createDataBuffer();
+      }
+
+      appendBuffer(
+        localSocket._writeState,
+        data.data,
+        BUFFER_SIZE,
+        null,
+        data.channel,
+        (chunk, done) => {
+          localSocket.write(chunk, done);
+        }
+      );
+    } finally {
+      ack();
+    }
+  });
+
+  socket.on('connect', () => {
+    console.log('Socket connected');
+    queueEmit(socket, 'client-register', { code });
+  });
+
+  socket.on('disconnect', () => {
+    console.log('Socket disconnected');
+    
+    Object.values(localSockets).forEach(s => s.destroy());
+    Object.keys(localSockets).forEach(k => delete localSockets[k]);
+    
+    delete socket._emitQueue;
+    delete socket._taskQueue;
+  });
+};

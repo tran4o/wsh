@@ -1,12 +1,15 @@
-var net = require('net');
+import { createServer } from 'net';
 
-var server = net.createServer(function(socket) {
-	socket.write('AJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJDDDDDDDDDDDEEEEEEEEEEEEE!\n');
-	socket.on("data",function(data) {
-		console.log("TCLIENT SENT "+data);
-	});
-	socket.pipe(socket);
+const server = createServer((socket) => {
+  socket.write('Echo server ready!\n');
+  
+  socket.on('data', (data) => {
+    console.log(`Client sent: ${data}`);
+  });
+  
+  socket.pipe(socket);
 });
 
-server.listen(1337, '127.0.0.1');
-
+server.listen(1337, '127.0.0.1', () => {
+  console.log('Test server listening on 127.0.0.1:1337');
+});

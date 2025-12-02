@@ -1,192 +1,209 @@
 #!/usr/bin/env node
 
-var BUFFER_SIZE = 1024*1024*20; // 20 MB
-var defgs = require("./defaults");
-var server = require("./server");
-var client = require("./client");
-var defs = require("./defaults");
-var semit = require("./serialize-socket");
-var processSync = require("./process-sync");
-var net = require('net');
-var io = require("socket.io-client");
-var freeport = require("freeport");	
-var args = [];
-var options = {};
-var t = process.argv.slice(2);
-exports.originalArgv = process.argv.slice(); 
-while (t.length) 
-{
-	var e = t.shift();
-	args.push(e);
-}
-exports.options=options;
-exports.args=args;
-//----------------------------
-function usage() {
-	console.log("USAGE : ");
-	console.log("wsh server [port DEF "+defs.serverListenPort+"]");
-	console.log("wsh client CODE [server DEF "+defs.serverUrl+"]");
-	console.log("\nThen : wsh <CODE> [standard ssh options, Host must be localhost!]\nExample : wsh BUS1 -L1111:localhost:5432 user@localhost");
-}
-if (!args.length)  {
-	usage();
-}
-var code=args.shift();
-switch (code) {
-	case "server":
-	case "s":
-	case "srv":
-		return server.exec(args);
-	case "client":
-	case "c":
-	case "cli":
-		return client.exec(args);
-}
-if (!code) {
-	return usage;
-}
-//------------------------------
-freeport(function(err, port) {
-	if (err) throw err;
-	var url = defs.serverUrl;
-	console.log("Connect to '"+code+"' by "+url+" forward to "+defs.clientConnectHost+":"+defs.clientConnectPort+". SSH local port "+port+")");
-	//------------------------------------------------------------------------------------------------------------------------------
-	var socket = io.connect("http://"+url);
-	var sockets={};
-	var doneS=false;
-	socket.on("connect",function() 
-	{
-		if (!doneS) 
-		{
-			doneS=1;
-			net.createServer(function(sock) 
-			{
-				var channel = (new Date()).getTime();
-				semit(socket,"wsh-connect",{code:code,channel:channel});
-				sockets[channel]=sock;
-				sock.on("close",function() {
-					if (!sockets[channel])
-						return;
-					delete sockets[channel];
-					semit(socket,"wsh-disconnect",{channel:channel});
-				});
-				sock.on("error",function(err) {
-					var s = sockets[channel];
-					if (!s)
-						return onDone();
-					console.error("Error in wsh socket read : "+err);
-					delete sockets[channel];
-					s.destroy();
-					onDone();
-				});
-				sock.on("data",function(data) {
-					if (!sock.__data) {
-						sock.__data=data;
-					} else {
-						sock.__data=Buffer.concat([sock.__data, data]);
-					}
-					if (sock.__data.length > BUFFER_SIZE)
-						sock.pause();
-					if (!sock.__working) {
-						sock.__working=true;
-						oneData();
-					}
-					function oneData() {
-						var d = sock.__data;
-						delete sock.__data;
-						semit(socket,"wsh-data",{data:d,channel:channel},function() {							
-							if (!sock.__data) {
-								sock.resume();
-								sock.__working=false;
-							} else 
-								oneData();
-						});
-					}
-				});
-			}).listen(port, "localhost",function() {
-				startSSH(port);
-			});
-		}
-	});
+import { connect } from 'socket.io-client';
+import { createServer, Socket } from 'net';
+import { spawn } from 'child_process';
+import freeport from 'freeport';
+import config from './config.js';
+import { startServer } from './server.js';
+import { startClient } from './client.js';
+import { queueEmit } from './queueEmit.js';
 
-	socket.on("client-disconnect",function(data,fn) {
-		//console.log(data.seq+" : client-disconnect");
-		try {
-			var s = sockets[data.channel];
-			if (!s)
-				return;
-			delete sockets[data.channel];
-			s.destroy();
-		} finally {
-			fn();
-		}
-	});
+const BUFFER_SIZE = 20 * 1024 * 1024; // 20MB
 
-	socket.on("client-data",function(data,fn) {
-		//console.log(data.seq+" : client-data : "+data.data.length);
-		try 
-		{
-			var s = sockets[data.channel];
-			if (!s)
-				return;
-			if (!s._data) {
-				s._data=data.data;
-			} else {
-				s._data=Buffer.concat([s._data, data.data]);
-			}
-			if (!s._working) {
-				s._working=true;
-				oneData();
-			}
-			function oneData() 
-			{
-				var d = s._data;
-				delete s._data;
-				s.write(d,function() {
-					if (!s._data) {
-						s._working=false;
-					} else 
-						oneData();
-				});
-			}
-		} finally {
-			fn();
-		}
-	});
-	
-	socket.on("error",function() {
-		for (var i in sockets) {
-			var s = sockets[i];
-			s.destroy();
-		}
-		sockets={};
-		delete socket._queue; //process-sync.js
-		delete socket.queue; // seralize-socket.js
-	});
+const args = process.argv.slice(2);
+export const originalArgv = process.argv.slice();
 
-	socket.on("disconnect",function(data) {
-		for (var i in sockets) {
-			var s = sockets[i];
-			s.destroy();
-			delete s._queue; 
-			delete s.queue; 
-		}
-		sockets={};
-		delete socket._queue; //process-sync.js
-		delete socket.queue; // seralize-socket.js
-	});
-});
+const showUsage = () => {
+  console.log('USAGE:');
+  console.log(`wsh server [port, default ${config.serverPort}]`);
+  console.log(`wsh client CODE [server, default ${config.serverUrl}]`);
+  console.log('\nSSH Tunnel:');
+  console.log('wsh <CODE> [ssh options, Host must be localhost]');
+  console.log('Example: wsh BUS1 -L1111:localhost:5432 user@localhost');
+};
 
-function startSSH(port) {
-	/*var exec="node.exe";
-	var args=["js/test/tclient.js",""+port];*/
-	var isWin = /^win/.test(process.platform);
-	var exec = isWin ? "ssh.exe" : "ssh";
-	args.unshift(port);
-	args.unshift("-p");
-	var opts = {stdio:[0,1,2]};
-	var p = require("child_process").spawn(exec,args,opts);
-	p.on("exit",function(res) {
-		process.exit(res);
-	});
+if (!args.length) {
+  showUsage();
+  process.exit(0);
+}
+
+const cmd = args.shift();
+
+switch (cmd) {
+  case 'server':
+  case 's':
+  case 'srv':
+    startServer(args);
+    break;
+    
+  case 'client':
+  case 'c':
+  case 'cli':
+    startClient(args);
+    break;
+    
+  default:
+    startTunnel(cmd, args);
+}
+
+function startTunnel(code, sshArgs) {
+  freeport((err, localPort) => {
+    if (err) throw err;
+
+    const url = config.serverUrl;
+    console.log(
+      `Tunnel '${code}' via ${url} -> ${config.targetHost}:${config.targetPort} (local port ${localPort})`
+    );
+
+    const socket = connect(`http://${url}`);
+    const tunnels = {};
+    let serverStarted = false;
+
+    const createDataBuffer = () => ({
+      buffer: null,
+      processing: false
+    });
+
+    const processBuffer = (state, tunnel, channel) => {
+      if (!state.buffer) {
+        state.processing = false;
+        return;
+      }
+
+      const data = state.buffer;
+      state.buffer = null;
+
+      queueEmit(socket, 'wsh-data', { data, channel }, () => {
+        if (state.buffer) {
+          processBuffer(state, tunnel, channel);
+        } else {
+          state.processing = false;
+          tunnel?.resume?.();
+        }
+      });
+    };
+
+    const appendBuffer = (state, newData, tunnel, channel) => {
+      state.buffer = state.buffer
+        ? Buffer.concat([state.buffer, newData])
+        : newData;
+
+      if (state.buffer.length > BUFFER_SIZE) {
+        tunnel?.pause?.();
+      }
+
+      if (!state.processing) {
+        state.processing = true;
+        processBuffer(state, tunnel, channel);
+      }
+    };
+
+    socket.on('connect', () => {
+      if (serverStarted) return;
+      serverStarted = true;
+
+      createServer((tunnel) => {
+        const channel = Date.now();
+        queueEmit(socket, 'wsh-connect', { code, channel });
+        tunnels[channel] = tunnel;
+
+        const dataState = createDataBuffer();
+
+        tunnel.on('data', (chunk) => {
+          appendBuffer(dataState, chunk, tunnel, channel);
+        });
+
+        const cleanup = () => {
+          if (!tunnels[channel]) return;
+          queueEmit(socket, 'wsh-disconnect', { channel });
+          delete tunnels[channel];
+        };
+
+        tunnel.on('close', cleanup);
+        tunnel.on('error', (err) => {
+          console.error('Tunnel error:', err);
+          cleanup();
+        });
+      }).listen(localPort, 'localhost', () => {
+        launchSSH(localPort, sshArgs);
+      });
+    });
+
+    socket.on('client-disconnect', (data, ack) => {
+      try {
+        const tunnel = tunnels[data.channel];
+        if (!tunnel) return;
+        
+        delete tunnels[data.channel];
+        tunnel.destroy();
+      } finally {
+        ack();
+      }
+    });
+
+    socket.on('client-data', (data, ack) => {
+      try {
+        const tunnel = tunnels[data.channel];
+        if (!tunnel) return;
+
+        if (!tunnel._writeState) {
+          tunnel._writeState = createDataBuffer();
+        }
+
+        const state = tunnel._writeState;
+        state.buffer = state.buffer
+          ? Buffer.concat([state.buffer, data.data])
+          : data.data;
+
+        if (!state.processing) {
+          state.processing = true;
+          writeNext();
+        }
+
+        function writeNext() {
+          if (!state.buffer) {
+            state.processing = false;
+            return;
+          }
+
+          const chunk = state.buffer;
+          state.buffer = null;
+          
+          tunnel.write(chunk, () => {
+            if (state.buffer) {
+              writeNext();
+            } else {
+              state.processing = false;
+            }
+          });
+        }
+      } finally {
+        ack();
+      }
+    });
+
+    const cleanup = () => {
+      Object.values(tunnels).forEach(t => t.destroy());
+      Object.keys(tunnels).forEach(k => delete tunnels[k]);
+      delete socket._emitQueue;
+      delete socket._taskQueue;
+    };
+
+    socket.on('error', cleanup);
+    socket.on('disconnect', cleanup);
+  });
+}
+
+function launchSSH(port, sshArgs) {
+  const isWin = /^win/.test(process.platform);
+  const sshCmd = isWin ? 'ssh.exe' : 'ssh';
+  
+  const args = ['-p', String(port), ...sshArgs];
+  const opts = { stdio: [0, 1, 2] };
+  
+  const proc = spawn(sshCmd, args, opts);
+  proc.on('exit', (code) => {
+    process.exit(code || 0);
+  });
 }
